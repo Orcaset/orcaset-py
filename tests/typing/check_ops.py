@@ -4,7 +4,7 @@ from collections.abc import Sequence
 from datetime import date
 from typing import assert_type
 
-from orcaset import Effect, Rule, Series, Val, date_union, get, ops
+from orcaset import Effect, Rule, Series, Val, date_union, get, ops, resample
 from orcaset.maybe import Maybe
 from orcaset.query import exact
 
@@ -89,3 +89,8 @@ assert_type(ops.scale(numeric, 2.0, name="literal"), Series[date, Maybe[float], 
 assert_type(ops.scale(numeric, factor, name="cell"), Series[date, Maybe[float], Maybe[float]])
 assert_type(ops.scale(numeric, rule_factor, name="rule"), Series[date, Maybe[float], Maybe[float]])
 ops.scale(numeric, prefix, name="bad factor")  # pyrefly: ignore[bad-argument-type]
+
+resampled = resample(combined, left.walk(), exact, name="resampled")
+assert_type(resampled, Series[date, str, Maybe[str]])
+resampled_dates = resample(combined, [D], exact, name="resampled dates")
+assert_type(resampled_dates, Series[date, str, Maybe[str]])

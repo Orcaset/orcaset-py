@@ -75,6 +75,10 @@ def map2[K: Key, L, R, T](
 ) -> Series[K, T, T]:
     """Map ``fn`` over two series' query answers across their merged domain.
 
+    The merged domain supplies the result's spine keys. Every query — on or
+    off the spine — queries both sources at the same key and maps their
+    answers; the merged cells are never aggregated.
+
     ``fn`` may return a plain value or an effect that demands other rules.
     Returned generators are interpreted as computations, not data.
     """
@@ -111,7 +115,8 @@ def mapn[K: Key, W, T](
     including sources whose head did not contribute it and sources past their
     own domain. The answers are passed unchanged and in source order to ``fn``.
     The function decides how to combine them (see ``query.filled`` for the
-    arithmetic ops' missing-value policy).
+    arithmetic ops' missing-value policy). The merged cells are never
+    aggregated; ``orcaset.resample`` reifies them under a query of their own.
 
     ``fn`` may return a plain value or an effect that demands other rules.
     Returned generators are interpreted as computations, not data.
@@ -146,7 +151,7 @@ def add[K: Key](
     fill: Maybe[float] = Na,
     name: str | None = None,
 ) -> Series[K, Maybe[float], Maybe[float]]:
-    """Sum of ``sources`` over their merged domain.
+    """Sum of ``sources``' answers at each queried key; cells span their merged domain.
 
     ``Na`` propagates unless ``fill`` is a non-``Na`` value.
     """
@@ -160,7 +165,10 @@ def mul[K: Key](
     fill: Maybe[float] = Na,
     name: str | None = None,
 ) -> Series[K, Maybe[float], Maybe[float]]:
-    """Product of ``sources`` over their merged domain.
+    """Product of ``sources``' answers at each queried key; cells span their merged domain.
+
+    A key coarser than the merged cells multiplies the sources' answers at
+    that key; it does not sum the cells' products (see ``orcaset.resample``).
 
     ``Na`` propagates unless ``fill`` is a non-``Na`` value.
     """
@@ -208,7 +216,7 @@ def sub[K: Key](
     fill: Maybe[float] = Na,
     name: str | None = None,
 ) -> Series[K, Maybe[float], Maybe[float]]:
-    """``left - right`` over the merged domain.
+    """``left - right`` of the sources' answers at each queried key; cells span the merged domain.
 
     ``Na`` propagates unless ``fill`` is a non-``Na`` value.
     """
@@ -231,7 +239,10 @@ def div[K: Key](
     fill: Maybe[float] = Na,
     name: str | None = None,
 ) -> Series[K, Maybe[float], Maybe[float]]:
-    """``left / right`` over the merged domain.
+    """``left / right`` of the sources' answers at each queried key; cells span the merged domain.
+
+    A key coarser than the merged cells divides the sources' answers at that
+    key; it does not aggregate the cells' quotients (see ``orcaset.resample``).
 
     ``Na`` propagates unless ``fill`` is a non-``Na`` value.
     """

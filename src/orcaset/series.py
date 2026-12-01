@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Generator, Hashable, Sequence
+from collections.abc import Callable, Generator, Hashable, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import date
 from types import GeneratorType
@@ -694,6 +694,62 @@ def clip_dates[V, W](
         return answer
 
     return Series(walk(None, source._cells), query, name=name)
+
+
+def resample[K: Key, W, T](
+    source: Series[K, Any, W],
+    keys: Iterable[K] | Chain[K, object],
+    query: QueryFn[K, W, T],
+    *,
+    name: str | None = None,
+) -> Series[K, W, T]:
+    """Reify ``source`` at ``keys`` as a series with its own query.
+
+    Each cell holds ``source``'s answer at one key and ``query`` folds those
+    cells, so other keys no longer look through to ``source``.
+
+    ``keys`` is any ascending iterable, such as ``Period.seq(start, freq)``,
+    or another series' ``walk()``, whose values are ignored. It is read lazily
+    and may be infinite.
+    """
+    name = name if name is not None else derived_name("resample", source)
+
+    def answer(key: K) -> Thunk[W]:
+        return Thunk(lambda: get_at(source, key))
+
+    if isinstance(keys, Rule):
+        return Series(map_cells(keys, lambda key, _value: answer(key), name=name), query, name=name)
+
+    key_at = _key_reader(keys)
+
+    def step(index: int) -> tuple[K, Thunk[W], int] | None:
+        key = key_at(index)
+        return None if key is None else (key, answer(key), index + 1)
+
+    return Series(unfold_cells(seed=0, step=step, name=name), query, name=name)
+
+
+def _key_reader[K: Key](keys: Iterable[K]) -> Callable[[int], K | None]:
+    """Read ``keys`` by position, ``None`` past the end.
+
+    Chain nodes are memoized per context, so a one-shot iterator cannot be
+    advanced by the nodes themselves. Keys drawn from it are kept instead.
+    """
+    if isinstance(keys, Sequence):
+        return lambda index: keys[index] if index < len(keys) else None
+
+    seen: list[K] = []
+    rest = iter(keys)
+
+    def key_at(index: int) -> K | None:
+        while len(seen) <= index:
+            try:
+                seen.append(next(rest))
+            except StopIteration:
+                return None
+        return seen[index]
+
+    return key_at
 
 
 type _Continued[K: Key, W] = tuple[int, Series[K, Any, W] | None, Cons[K, W] | None]

@@ -218,6 +218,18 @@ line_c: Series[Period, Maybe[float], Maybe[float]] = ops.add(
 
 `ops` has combinators for `map`, `map2`, `mapn`, `add`, `mul`, `neg`, `scale`, `sub` and `div`.
 
+An `ops` result has no query of its own. Every query, at any key, queries the sources at that key and combines their answers; the merged domain only supplies the keys of `walk()` and of statement columns. A key coarser than the merged cells therefore gets the operation applied to the sources' answers at that key, not an aggregate of the merged cells. For `add` over accruing sources the two agree. For `mul` and `div` they differ: a quarterly query on monthly `price × volume` multiplies the quarterly price answer by the quarterly volume answer.
+
+To fix the grain instead, reify the result with `resample(source, keys, query)`. Each cell holds `source`'s answer at one of `keys`, and `query` folds those cells:
+
+```py
+revenue = ops.mul(price, volume, merge_keys=period_union, name="Revenue")
+months = Period.seq(date(2025, 12, 31), relativedelta(months=1, day=31))
+monthly_revenue = resample(revenue, months, query.covered, name="Monthly revenue")
+```
+
+A quarterly query on `monthly_revenue` sums the three monthly products. `keys` are the ascending cell keys: any iterable, such as a list or a possibly infinite `Period.seq(...)`. To line up with another series, pass its `walk()`, e.g. `resample(revenue, volume.walk(), query.covered)`; only the chain's keys are used.
+
 Other constructors: `Series.of(query, pairs)` builds a series from a list of `(key, value)` pairs (values may be `Thunk`s); `of_cells(pairs)` builds the same chain without a query, e.g. for `Series.flatten` components. `Series.empty(query)` builds a series with no cells, answered entirely by its query; give the type parameters explicitly, e.g. `Series[Period, float, Maybe[float]].empty(query.accrue_drop(YF.cmonthly))`. `clip_periods` and `clip_dates` restrict a series to a window, and `concat_cells` and `flat_map_cells` join chains of chains; see [patterns.md](patterns.md).
 Use `orcaset.date_union` as the key merge function for date-keyed series.
 

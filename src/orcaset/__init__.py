@@ -41,6 +41,7 @@ from orcaset.series import (
     map_cells,
     merge_cells,
     of_cells,
+    resample,
     scan_cells,
     unfold_cells,
 )
@@ -99,6 +100,7 @@ __all__ = [
     "period_split",
     "period_union",
     "query",
+    "resample",
     "scan_cells",
     "stmt",
     "unfold_cells",

@@ -9,6 +9,13 @@ change between minor releases.
 
 ## [Unreleased]
 
+### Added
+
+- `resample(source, keys, query)` reifies a series at `keys` as a series with
+  its own query: each cell holds `source`'s answer at one key. `keys` is an
+  iterable of keys, such as `Period.seq(...)`, or another series' `walk()`.
+  Use it to fix the grain at which an `ops` result aggregates.
+
 ### Changed
 
 - **Breaking:** `Fn` no longer takes a `structural` argument. Whether a rule is
