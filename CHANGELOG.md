@@ -11,6 +11,14 @@ change between minor releases.
 
 ### Added
 
+- `Context.set(rule, value)` and `Context.set_at(rule, key, value)` override
+  `Val` and `KeyedVal` inputs per context without mutating rule definitions.
+  Subsequent `get` / `get_at` calls incrementally verify dependencies, reuse
+  unchanged subgraphs via early cutoff, and re-solve dirty cyclic components
+  from their `Iterate` seeds.
+- `Context.sweep(*, keep_revisions=1)` evicts cached cells unused for at least
+  `keep_revisions` revisions (or all non-overridden cells when `0`), pruning
+  unreferenced ephemeral rules while preserving input overrides.
 - `resample(source, keys, query)` reifies a series at `keys` as a series with
   its own query: each cell holds `source`'s answer at one key. `keys` is an
   iterable of keys, such as `Period.seq(...)`, or another series' `walk()`.
