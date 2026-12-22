@@ -86,15 +86,15 @@ def test_stored_key_not_unfolded_is_not_a_dependency():
     rev, costs = _literal_model()
     ctx = Context()
     assert not ctx.depends_on((costs, JAN), (rev, MAR))
-    cached = len(ctx._compute_cache)
+    cached = len(ctx._cells)
     assert not ctx.depends_on((costs, JAN), (rev, MAR))
-    assert len(ctx._compute_cache) == cached, "target lookup must not force computation"
+    assert len(ctx._cells) == cached, "target lookup must not force computation"
 
 
 def test_materializes_source_on_fresh_context():
     rev, costs = _literal_model()
     ctx = Context()
-    assert ctx._deps == {}
+    assert ctx._cells == {}
     assert ctx.depends_on((costs, JAN), (rev, JAN))
 
 

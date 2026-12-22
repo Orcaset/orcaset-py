@@ -3,13 +3,14 @@
 
 from __future__ import annotations
 
+import builtins
 from collections import deque
 from collections.abc import Callable, Generator, Hashable
 from dataclasses import dataclass, field
 from types import GeneratorType
 from typing import Any, NoReturn, cast, overload
 
-from orcaset.rule import _UNIT, Effect, Iterate, KeyedRule, Rule
+from orcaset.rule import _UNIT, Effect, Iterate, KeyedRule, KeyedVal, Rule, Val
 from orcaset.series import Cons, Series
 
 type RuleKey = tuple[int, Hashable]
@@ -143,6 +144,49 @@ def _history_lines(values: tuple[Any, ...], residuals: tuple[float, ...]) -> lis
     ]
 
 
+def _values_equal(old: Any, new: Any) -> bool:
+    if old is new:
+        return True
+    if type(old) is not type(new):
+        return False
+    try:
+        return bool(old == new)
+    except TypeError, ValueError:
+        return False
+
+
+@dataclass(slots=True)
+class _Cell:
+    value: Any
+    verified_at: int
+    changed_at: int
+    last_used_rev: int
+    deps: tuple[RuleKey, ...] = ()
+
+
+@dataclass(slots=True)
+class _SCC:
+    members: frozenset[RuleKey]
+    external_deps: tuple[RuleKey, ...]
+    verified_at: int
+
+
+@dataclass(slots=True)
+class _VerifyFrame:
+    cell: RuleKey
+    verified_at: int
+    deps: tuple[RuleKey, ...]
+    index: int = 0
+    scc: _SCC | None = None
+    expanded_scc: bool = False
+
+
+class _VerifyCycle(Exception):
+    def __init__(self, cell: RuleKey) -> None:
+        super().__init__(cell)
+        self.cell = cell
+
+
 @dataclass(slots=True)
 class _FixedPoint:
     cut: RuleKey
@@ -160,11 +204,15 @@ class Context:
     def __init__(self, *, tol: float = 1e-9, max_iter: int = 1000) -> None:
         self._tol = tol
         self._max_iter = max_iter
-        self._compute_cache: dict[RuleKey, Any] = {}
-        self._deps: dict[RuleKey, set[RuleKey]] = {}
+        self._revision: int = 1
+        self._cells: dict[RuleKey, _Cell] = {}
+        self._overrides: dict[RuleKey, Any] = {}
+        self._sccs: dict[RuleKey, _SCC] = {}
+        self._targets: dict[int, Target] = {}
+        self._verifying: dict[RuleKey, tuple[int, int]] = {}
+        self._old_entries: dict[RuleKey, _Cell] = {}
         self._stack: list[RuleKey] = []
         self._on_stack: set[RuleKey] = set()
-        self._targets: dict[int, Target] = {}
         self._pending_spec: dict[RuleKey, Iterate[Any]] = {}
         self._fp: dict[RuleKey, _FixedPoint] = {}
 
@@ -173,6 +221,83 @@ class Context:
 
     def get[V](self, rule: Rule[V]) -> V:
         return self._resolve(rule, _UNIT, lambda: rule.compute())
+
+    def set[V](self, rule: Val[V], value: V) -> None:
+        """Override a ``Val`` rule's value in this context."""
+        if self._on_stack or self._verifying:
+            raise RuntimeError("cannot mutate context while resolving")
+        if not isinstance(rule, Val):
+            raise TypeError(f"expected Val, got {type(rule).__name__}")
+        cell: RuleKey = (rule._id, _UNIT)
+        if cell in self._overrides:
+            current: Any = self._overrides[cell]
+        elif cell in self._cells:
+            current = self._cells[cell].value
+        else:
+            current = rule.value
+        self._apply_override(rule, cell, current, value)
+
+    def set_at[K: Hashable, V](self, rule: KeyedVal[K, V], key: K, value: V) -> None:
+        """Override a ``KeyedVal`` rule's value at ``key`` in this context."""
+        if self._on_stack or self._verifying:
+            raise RuntimeError("cannot mutate context while resolving")
+        if not isinstance(rule, KeyedVal):
+            raise TypeError(f"expected KeyedVal, got {type(rule).__name__}")
+        cell: RuleKey = (rule._id, key)
+        if cell in self._overrides:
+            current: Any = self._overrides[cell]
+        elif cell in self._cells:
+            current = self._cells[cell].value
+        else:
+            current = rule.values.get(key, _MISSING)
+        self._apply_override(rule, cell, current, value)
+
+    def _apply_override(self, rule: Target, cell: RuleKey, current: Any, value: Any) -> None:
+        self._overrides[cell] = value
+        self._targets[rule._id] = rule
+        if current is not _MISSING and _values_equal(current, value):
+            return
+        self._revision += 1
+        self._old_entries.clear()
+        rev = self._revision
+        self._cells[cell] = _Cell(value=value, verified_at=rev, changed_at=rev, last_used_rev=rev)
+
+    def sweep(self, *, keep_revisions: int = 1) -> int:
+        """Evict cached cells unused for at least ``keep_revisions`` revisions.
+
+        Overridden input cells are never evicted. Passing ``keep_revisions=0``
+        evicts every non-overridden cell. Returns the number of evicted cells.
+        """
+        if self._on_stack or self._verifying:
+            raise RuntimeError("cannot sweep context while resolving")
+        if keep_revisions < 0:
+            raise ValueError(f"keep_revisions must be non-negative, got {keep_revisions}")
+        overrides = self._overrides
+        cells = self._cells
+        sccs = self._sccs
+        cutoff = self._revision - keep_revisions
+        to_evict: set[RuleKey] = set()
+        for key, entry in cells.items():
+            if key in overrides:
+                continue
+            if keep_revisions == 0 or entry.last_used_rev <= cutoff:
+                to_evict.add(key)
+        for key in list(to_evict):
+            scc = sccs.get(key)
+            if scc is not None:
+                to_evict.update(scc.members)
+        evicted = 0
+        for key in to_evict:
+            if cells.pop(key, None) is not None:
+                evicted += 1
+            sccs.pop(key, None)
+        self._old_entries.clear()
+        live_ids = {key[0] for key in cells}
+        live_ids.update(key[0] for key in overrides)
+        for rule_id in list(self._targets):
+            if rule_id not in live_ids:
+                del self._targets[rule_id]
+        return evicted
 
     @overload
     def dependencies[V](self, rule: Rule[V], *, structural: bool = False) -> DepNode: ...
@@ -251,6 +376,141 @@ class Context:
         nodes.append(self._goal_node(path[-1], target))
         return tuple(nodes)
 
+    def _evict_cell(self, cell: RuleKey) -> None:
+        scc = self._sccs.get(cell)
+        if scc is not None:
+            for member in scc.members:
+                old = self._cells.pop(member, None)
+                if old is not None:
+                    self._old_entries.setdefault(member, old)
+                self._sccs.pop(member, None)
+        else:
+            old = self._cells.pop(cell, None)
+            if old is not None:
+                self._old_entries.setdefault(cell, old)
+
+    def _verify_cell(self, root: RuleKey) -> bool:
+        cells = self._cells
+        root_entry = cells.get(root)
+        if root_entry is None:
+            return False
+        rev = self._revision
+        if root_entry.verified_at == rev:
+            root_entry.last_used_rev = rev
+            return True
+
+        v_stack: list[_VerifyFrame] = []
+        token = id(v_stack)
+        verifying = self._verifying
+        sccs = self._sccs
+        on_stack = self._on_stack
+
+        def push_frame(cell: RuleKey, entry: _Cell) -> None:
+            scc = sccs.get(cell)
+            idx = len(v_stack)
+            frame = _VerifyFrame(
+                cell=cell,
+                verified_at=entry.verified_at,
+                deps=entry.deps,
+                scc=scc,
+            )
+            v_stack.append(frame)
+            if scc is not None:
+                for member in scc.members:
+                    verifying[member] = (token, idx)
+            else:
+                verifying[cell] = (token, idx)
+
+        def pop_frame() -> _VerifyFrame:
+            frame = v_stack.pop()
+            if frame.scc is not None:
+                for member in frame.scc.members:
+                    verifying.pop(member, None)
+            else:
+                verifying.pop(frame.cell, None)
+            return frame
+
+        push_frame(root, root_entry)
+        try:
+            while v_stack:
+                frame = v_stack[-1]
+                if frame.index == len(frame.deps):
+                    pop_frame()
+                    if frame.scc is not None:
+                        frame.scc.verified_at = rev
+                        for member in frame.scc.members:
+                            m_entry = cells[member]
+                            m_entry.verified_at = rev
+                            m_entry.last_used_rev = rev
+                    else:
+                        f_entry = cells[frame.cell]
+                        f_entry.verified_at = rev
+                        f_entry.last_used_rev = rev
+                    continue
+
+                dep = frame.deps[frame.index]
+                if frame.scc is not None and dep in frame.scc.members:
+                    if not frame.expanded_scc:
+                        checked = set(frame.deps[: frame.index])
+                        extra = tuple(d for d in frame.scc.external_deps if d not in checked)
+                        frame.deps = (*frame.deps[: frame.index], *extra)
+                        frame.expanded_scc = True
+                    else:
+                        frame.index += 1
+                    continue
+
+                if dep in on_stack:
+                    pass
+                elif dep in verifying:
+                    owner = verifying[dep]
+                    if owner[0] != token:
+                        while v_stack:
+                            self._evict_cell(pop_frame().cell)
+                        raise _VerifyCycle(dep)
+                    target_idx = owner[1]
+                    while len(v_stack) - 1 > target_idx:
+                        self._evict_cell(pop_frame().cell)
+                else:
+                    dep_entry = cells.get(dep)
+                    if dep_entry is None:
+                        pass
+                    elif dep_entry.verified_at == rev:
+                        dep_entry.last_used_rev = rev
+                        if dep_entry.changed_at <= frame.verified_at:
+                            frame.index += 1
+                            continue
+                    else:
+                        push_frame(dep, dep_entry)
+                        continue
+
+                recompute_frame = pop_frame()
+                self._evict_cell(recompute_frame.cell)
+                if not v_stack:
+                    return False
+
+                while True:
+                    try:
+                        self._eval_cell(recompute_frame.cell)
+                        break
+                    except _VerifyCycle as exc:
+                        owner = verifying.get(exc.cell)
+                        if owner is None or owner[0] != token:
+                            while v_stack:
+                                self._evict_cell(pop_frame().cell)
+                            raise
+                        target_idx = owner[1]
+                        while len(v_stack) - 1 > target_idx:
+                            self._evict_cell(pop_frame().cell)
+                        recompute_frame = pop_frame()
+                        self._evict_cell(recompute_frame.cell)
+                        if not v_stack:
+                            return False
+        finally:
+            while v_stack:
+                pop_frame()
+
+        return True
+
     def _resolve[V](
         self,
         target: Target,
@@ -261,18 +521,33 @@ class Context:
         targets = self._targets
         targets[target._id] = target
         on_stack = self._on_stack
-        cache = self._compute_cache
+        cells = self._cells
+        overrides = self._overrides
+        verifying = self._verifying
+        rev = self._revision
 
         if cell in on_stack:
+            if verifying:
+                raise _VerifyCycle(cell)
             self._raise_cycle(cell)
+        if cell in verifying:
+            raise _VerifyCycle(cell)
 
-        cached = cache.get(cell, _MISSING)
-        if cached is not _MISSING:
-            return cast(V, cached)
+        entry = cells.get(cell)
+        if entry is not None:
+            if entry.verified_at == rev:
+                entry.last_used_rev = rev
+                return cast(V, entry.value)
+            if self._verify_cell(cell):
+                return cast(V, cells[cell].value)
+
+        override = overrides.get(cell, _MISSING)
+        if override is not _MISSING:
+            return cast(V, self._commit(cell, override, ()))
 
         result = compute()
         if result.__class__ is not GeneratorType and not isinstance(result, Generator):
-            return cast(V, self._commit(cell, result))
+            return cast(V, self._commit(cell, result, ()))
 
         # Suspending scheduler: each frame is a paused ``compute`` generator.
         # Yielded ``Demand``s either resolve from cache immediately or push a
@@ -282,16 +557,14 @@ class Context:
         # component can cut it; the scheduler iterates until every seeded
         # cell observed this iteration is within its tolerance.
         stack = self._stack
-        deps_by_cell = self._deps
         pending_spec = self._pending_spec
-        fixed_points = self._fp
         stack_start = len(stack)
 
         frames: list[Effect[Any]] = [result]
+        frame_deps: list[dict[RuleKey, None]] = [{}]
         stack.append(cell)
         on_stack.add(cell)
-        # The running frame's dependency set, ``None`` until it records one.
-        deps = deps_by_cell.get(cell)
+        deps = frame_deps[-1]
         send = result.send
         to_send: Any = None
         try:
@@ -302,16 +575,12 @@ class Context:
                     finished = stack.pop()
                     on_stack.discard(finished)
                     frames.pop()
-                    to_send = stop.value
-                    cache[finished] = to_send
-                    if pending_spec:
-                        pending_spec.pop(finished, None)
-                    if fixed_points:
-                        self._note_written(finished)
+                    finished_deps = tuple(frame_deps.pop())
+                    to_send = self._commit(finished, stop.value, finished_deps)
                     if not frames:
                         break
                     send = frames[-1].send
-                    deps = deps_by_cell.get(stack[-1])
+                    deps = frame_deps[-1]
                 else:
                     dep_target = demanded.target
                     dep_key = demanded.key
@@ -322,47 +591,74 @@ class Context:
                         else (dep_target._id, dep_key)
                     )
                     targets[dep_target._id] = dep_target
-                    if deps is None:
-                        deps = deps_by_cell.setdefault(stack[-1], set())
-                    deps.add(child)
+                    deps[child] = None
 
-                    dep_cached = cache.get(child, _MISSING)
-                    if dep_cached is not _MISSING:
-                        to_send = dep_cached
+                    dep_entry = cells.get(child)
+                    if dep_entry is not None and dep_entry.verified_at == rev:
+                        dep_entry.last_used_rev = rev
+                        to_send = dep_entry.value
                     elif child in on_stack:
-                        to_send = self._on_cycle(child, demanded.iterate, frames, stack_start)
+                        if verifying and stack.index(child) < stack_start:
+                            raise _VerifyCycle(child)
+                        to_send = self._on_cycle(
+                            child, demanded.iterate, frames, frame_deps, stack_start
+                        )
                         if not frames:
                             break
                         send = frames[-1].send
-                        deps = deps_by_cell.get(stack[-1])
+                        deps = frame_deps[-1]
+                    elif child in verifying:
+                        raise _VerifyCycle(child)
                     else:
-                        if demanded.iterate is not None:
-                            pending_spec.setdefault(child, demanded.iterate)
-                        started = _start(dep_target, dep_key)
-                        if started.__class__ is GeneratorType or isinstance(started, Generator):
-                            stack.append(child)
-                            on_stack.add(child)
-                            frames.append(started)
-                            send = started.send
-                            deps = deps_by_cell.get(child)
-                            to_send = None
+                        verified = False
+                        if dep_entry is not None:
+                            try:
+                                verified = self._verify_cell(child)
+                            except _VerifyCycle as exc:
+                                if exc.cell in on_stack and stack.index(exc.cell) >= stack_start:
+                                    self._evict_cell(child)
+                                    verified = False
+                                else:
+                                    raise
+                        if verified:
+                            to_send = cells[child].value
                         else:
-                            # A plain value needs no frame: memoize it directly.
-                            to_send = self._commit(child, started)
+                            child_override = overrides.get(child, _MISSING)
+                            if child_override is not _MISSING:
+                                to_send = self._commit(child, child_override, ())
+                            else:
+                                if demanded.iterate is not None:
+                                    pending_spec.setdefault(child, demanded.iterate)
+                                started = _start(dep_target, dep_key)
+                                if started.__class__ is GeneratorType or isinstance(
+                                    started, Generator
+                                ):
+                                    stack.append(child)
+                                    on_stack.add(child)
+                                    frames.append(started)
+                                    frame_deps.append({})
+                                    send = started.send
+                                    deps = frame_deps[-1]
+                                    to_send = None
+                                else:
+                                    # A plain value needs no frame: memoize it directly.
+                                    to_send = self._commit(child, started, ())
         finally:
             for frame in reversed(frames):
                 frame.close()
             for stale in stack[stack_start:]:
                 on_stack.discard(stale)
+                pending_spec.pop(stale, None)
             del stack[stack_start:]
 
-        return cast(V, cache[cell])
+        return cast(V, cells[cell].value)
 
     def _on_cycle(
         self,
         child: RuleKey,
         iterate: Iterate[Any] | None,
         frames: list[Effect[Any]],
+        frame_deps: list[dict[RuleKey, None]],
         stack_start: int,
     ) -> Any:
         cycle_start = self._stack.index(child)
@@ -377,7 +673,7 @@ class Context:
             self._raise_cycle(child)
         if cycle_start < stack_start:
             self._raise_cycle(child)
-        self._unwind(cycle_start, frames)
+        self._unwind(cycle_start, frames, frame_deps)
         cut = child if child in specs else next(cell for cell in reversed(cycle) if cell in specs)
         return self._iterate_scc(child, cut, specs)
 
@@ -396,11 +692,18 @@ class Context:
             specs[back_edge_target] = back_edge_iterate
         return specs
 
-    def _unwind(self, cycle_start: int, frames: list[Effect[Any]]) -> None:
+    def _unwind(
+        self,
+        cycle_start: int,
+        frames: list[Effect[Any]],
+        frame_deps: list[dict[RuleKey, None]],
+    ) -> None:
         while len(self._stack) > cycle_start:
-            frames[-1].close()
-            frames.pop()
-            self._on_stack.discard(self._stack.pop())
+            frames.pop().close()
+            frame_deps.pop()
+            unwound = self._stack.pop()
+            self._on_stack.discard(unwound)
+            self._pending_spec.pop(unwound, None)
 
     def _inject(self, fp: _FixedPoint, specs: dict[RuleKey, Iterate[Any]]) -> Any:
         for cell, spec in specs.items():
@@ -426,36 +729,64 @@ class Context:
             prev={cell: spec.seed for cell, spec in specs.items()},
             guesses=[specs[cut].seed],
         )
+        rev = self._revision
         self._fp[cut] = fp
+        done = False
+        frozen: list[RuleKey] = []
         try:
             while True:
                 if entry == cut:
                     self._invalidate(fp)
                     new_cut = self._eval_cell(cut)
                 else:
-                    self._compute_cache[cut] = fp.prev[cut]
+                    self._cells[cut] = _Cell(
+                        value=fp.prev[cut],
+                        verified_at=rev,
+                        changed_at=rev,
+                        last_used_rev=rev,
+                    )
                     self._invalidate(fp, keep=cut)
                     self._eval_cell(entry)
-                    self._compute_cache.pop(cut, None)
+                    self._cells.pop(cut, None)
+                    self._sccs.pop(cut, None)
                     new_cut = self._eval_cell(cut)
                 new_vals = self._seeded_values(fp, new_cut)
                 if self._record_iterate(fp, new_vals):
                     self._fp.pop(cut, None)
-                    self._freeze(fp)
-                    return self._eval_cell(entry)
+                    if not self._fp:
+                        self._apply_early_cutoff(cut)
+                    self._freeze(fp, frozen)
+                    result = self._eval_cell(entry)
+                    done = True
+                    return result
                 if fp.iteration >= self._max_iters(fp, new_vals):
                     raise self._convergence_error(fp)
         finally:
             self._fp.pop(cut, None)
+            if not done:
+                self._invalidate(fp)
+                self._cells.pop(cut, None)
+                self._sccs.pop(cut, None)
+                for key in frozen:
+                    self._cells.pop(key, None)
+                    self._sccs.pop(key, None)
+
+    def _apply_early_cutoff(self, cell: RuleKey) -> None:
+        old = self._old_entries.pop(cell, None)
+        if old is not None:
+            entry = self._cells.get(cell)
+            if entry is not None and _values_equal(old.value, entry.value):
+                entry.changed_at = old.changed_at
 
     def _seeded_values(self, fp: _FixedPoint, cut_value: Any) -> dict[RuleKey, Any]:
         values = {fp.cut: cut_value}
+        rev = self._revision
         for cell in fp.specs:
             if cell == fp.cut:
                 continue
-            cached = self._compute_cache.get(cell, _MISSING)
-            if cached is not _MISSING:
-                values[cell] = cached
+            entry = self._cells.get(cell)
+            if entry is not None and entry.verified_at == rev:
+                values[cell] = entry.value
         return values
 
     def _record_iterate(self, fp: _FixedPoint, new_vals: dict[RuleKey, Any]) -> bool:
@@ -480,28 +811,139 @@ class Context:
             fp.prev = {**fp.prev, **new_vals}
         return converged
 
-    def _freeze(self, fp: _FixedPoint) -> None:
-        to_recompute = [key for key in fp.written if key != fp.cut]
+    def _freeze(self, fp: _FixedPoint, frozen: list[RuleKey]) -> None:
+        to_recompute = list(dict.fromkeys(key for key in fp.written if key != fp.cut))
         fp.written.clear()
+        frozen.extend(to_recompute)
         for key in to_recompute:
-            self._compute_cache.pop(key, None)
-            self._deps.pop(key, None)
+            self._cells.pop(key, None)
+            self._sccs.pop(key, None)
             self._pending_spec.pop(key, None)
         for key in to_recompute:
-            if self._compute_cache.get(key, _MISSING) is _MISSING:
+            if key not in self._cells:
                 self._eval_cell(key)
+        if not self._fp:
+            self._record_sccs(set(to_recompute) | {fp.cut}, fp.cut)
+
+    def _record_sccs(self, touched: builtins.set[RuleKey], cut: RuleKey) -> None:
+        cells = self._cells
+        sccs = self._sccs
+        nodes: set[RuleKey] = set()
+        for key in touched:
+            if key in cells:
+                nodes.add(key)
+                existing = sccs.get(key)
+                if existing is not None:
+                    for member in existing.members:
+                        if member in cells:
+                            nodes.add(member)
+
+        index_by_node: dict[RuleKey, int] = {}
+        lowlink: dict[RuleKey, int] = {}
+        on_tstack: set[RuleKey] = set()
+        t_stack: list[RuleKey] = []
+        next_idx = 0
+        components: list[list[RuleKey]] = []
+
+        for start in nodes:
+            if start in index_by_node:
+                continue
+            index_by_node[start] = lowlink[start] = next_idx
+            next_idx += 1
+            t_stack.append(start)
+            on_tstack.add(start)
+            call_stack: list[tuple[RuleKey, int]] = [(start, 0)]
+
+            while call_stack:
+                u, dep_i = call_stack[-1]
+                u_deps = cells[u].deps
+                if dep_i < len(u_deps):
+                    call_stack[-1] = (u, dep_i + 1)
+                    v = u_deps[dep_i]
+                    if v not in nodes:
+                        continue
+                    if v not in index_by_node:
+                        index_by_node[v] = lowlink[v] = next_idx
+                        next_idx += 1
+                        t_stack.append(v)
+                        on_tstack.add(v)
+                        call_stack.append((v, 0))
+                    elif v in on_tstack:
+                        lowlink[u] = min(lowlink[u], index_by_node[v])
+                else:
+                    call_stack.pop()
+                    if call_stack:
+                        parent = call_stack[-1][0]
+                        lowlink[parent] = min(lowlink[parent], lowlink[u])
+                    if lowlink[u] == index_by_node[u]:
+                        comp: list[RuleKey] = []
+                        while True:
+                            w = t_stack.pop()
+                            on_tstack.discard(w)
+                            comp.append(w)
+                            if w == u:
+                                break
+                        components.append(comp)
+
+        rev = self._revision
+        for comp in components:
+            if len(comp) == 1 and comp[0] not in cells[comp[0]].deps:
+                sccs.pop(comp[0], None)
+                continue
+            members = frozenset(comp)
+            ext_seen: dict[RuleKey, None] = {}
+            visited: set[RuleKey] = set()
+            starts = [cut] if cut in members else []
+            starts.extend(reversed(comp))
+            for root_m in starts:
+                if root_m in visited:
+                    continue
+                visited.add(root_m)
+                dfs_stack: list[tuple[RuleKey, int]] = [(root_m, 0)]
+                while dfs_stack:
+                    cur, i = dfs_stack[-1]
+                    cur_deps = cells[cur].deps
+                    if i < len(cur_deps):
+                        dfs_stack[-1] = (cur, i + 1)
+                        d = cur_deps[i]
+                        if d in members:
+                            if d not in visited:
+                                visited.add(d)
+                                dfs_stack.append((d, 0))
+                        else:
+                            ext_seen[d] = None
+                    else:
+                        dfs_stack.pop()
+            scc = _SCC(members=members, external_deps=tuple(ext_seen), verified_at=rev)
+            for member in members:
+                sccs[member] = scc
 
     def _eval_cell(self, cell: RuleKey) -> Any:
-        cached = self._compute_cache.get(cell, _MISSING)
-        if cached is not _MISSING:
-            return cached
+        entry = self._cells.get(cell)
+        if entry is not None and entry.verified_at == self._revision:
+            entry.last_used_rev = self._revision
+            return entry.value
         target = self._targets[cell[0]]
         return self._resolve(target, cell[1], lambda: _start(target, cell[1]))
 
-    def _commit(self, finished: RuleKey, value: Any) -> Any:
-        self._compute_cache[finished] = value
-        self._pending_spec.pop(finished, None)
-        self._note_written(finished)
+    def _commit(self, finished: RuleKey, value: Any, deps: tuple[RuleKey, ...]) -> Any:
+        rev = self._revision
+        changed_at = rev
+        if not self._fp:
+            old = self._old_entries.pop(finished, None)
+            if old is not None and _values_equal(old.value, value):
+                changed_at = old.changed_at
+        self._cells[finished] = _Cell(
+            value=value,
+            verified_at=rev,
+            changed_at=changed_at,
+            last_used_rev=rev,
+            deps=deps,
+        )
+        if self._pending_spec:
+            self._pending_spec.pop(finished, None)
+        if self._fp:
+            self._note_written(finished)
         return value
 
     def _note_written(self, finished: RuleKey) -> None:
@@ -514,8 +956,8 @@ class Context:
             if key == keep:
                 kept.append(key)
                 continue
-            self._compute_cache.pop(key, None)
-            self._deps.pop(key, None)
+            self._cells.pop(key, None)
+            self._sccs.pop(key, None)
             self._pending_spec.pop(key, None)
             if key != fp.cut:
                 self._fp.pop(key, None)
@@ -581,7 +1023,8 @@ class Context:
         """
         if not isinstance(rule, Series):
             return None
-        node = self._compute_cache.get((rule._cells.id, _UNIT))
+        entry = self._cells.get((rule._cells.id, _UNIT))
+        node = entry.value if entry is not None else None
         while isinstance(node, Cons):
             if node.key == key:
                 return (node.value.id, _UNIT)
@@ -591,7 +1034,8 @@ class Context:
                 return None
             if not before:
                 return None
-            node = self._compute_cache.get((node.tail.id, _UNIT))
+            entry = self._cells.get((node.tail.id, _UNIT))
+            node = entry.value if entry is not None else None
         return None
 
     def _search(self, start: RuleKey, goals: frozenset[RuleKey]) -> list[RuleKey] | None:
@@ -615,33 +1059,35 @@ class Context:
         return None
 
     def _path_node(self, cell: RuleKey) -> DepNode:
-        return DepNode(
-            name=self._targets[cell[0]].name, key=cell[1], value=self._compute_cache[cell]
-        )
+        return DepNode(name=self._targets[cell[0]].name, key=cell[1], value=self._cells[cell].value)
 
     def _goal_node(self, cell: RuleKey, ref: Rule[Any] | KeyedRuleRef[Any]) -> DepNode:
-        value = self._compute_cache[cell]
+        value = self._cells[cell].value
         if isinstance(ref, tuple):
             rule, key = ref
             return DepNode(name=rule.name, key=key, value=value)
         return DepNode(name=ref.name, key=_UNIT, value=value)
 
     def _sorted_children(self, cell: RuleKey) -> list[RuleKey]:
+        entry = self._cells.get(cell)
+        if entry is None:
+            return []
+
         def sort_key(child: RuleKey) -> tuple[str, str, int]:
             return (self._targets[child[0]].name, repr(child[1]), child[0])
 
-        return sorted(self._deps.get(cell, ()), key=sort_key)
+        return sorted(entry.deps, key=sort_key)
 
     def _dep_node(
         self,
         cell: RuleKey,
         *,
-        seen: set[RuleKey],
+        seen: builtins.set[RuleKey],
         structural: bool,
     ) -> DepNode:
         target_id, key = cell
         name = self._targets[target_id].name
-        value = self._compute_cache[cell]
+        value = self._cells[cell].value
         if cell in seen:
             return DepNode(name=name, key=key, value=value, deps=())
 
@@ -662,7 +1108,7 @@ class Context:
         self,
         cell: RuleKey,
         *,
-        seen: set[RuleKey],
+        seen: builtins.set[RuleKey],
         structural: bool,
     ) -> tuple[DepNode, ...]:
         target = self._targets[cell[0]]
