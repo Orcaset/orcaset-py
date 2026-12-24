@@ -210,6 +210,7 @@ class Context:
         self._sccs: dict[RuleKey, _SCC] = {}
         self._targets: dict[int, Target] = {}
         self._verifying: dict[RuleKey, tuple[int, int]] = {}
+        self._verify_floors: list[int] = []
         self._old_entries: dict[RuleKey, _Cell] = {}
         self._stack: list[RuleKey] = []
         self._on_stack: set[RuleKey] = set()
@@ -431,6 +432,7 @@ class Context:
             return frame
 
         push_frame(root, root_entry)
+        self._verify_floors.append(len(self._stack))
         try:
             while v_stack:
                 frame = v_stack[-1]
@@ -506,6 +508,7 @@ class Context:
                         if not v_stack:
                             return False
         finally:
+            self._verify_floors.pop()
             while v_stack:
                 pop_frame()
 
@@ -524,10 +527,11 @@ class Context:
         cells = self._cells
         overrides = self._overrides
         verifying = self._verifying
+        verify_floors = self._verify_floors
         rev = self._revision
 
         if cell in on_stack:
-            if verifying:
+            if verify_floors and self._stack.index(cell) < verify_floors[-1]:
                 raise _VerifyCycle(cell)
             self._raise_cycle(cell)
         if cell in verifying:
@@ -598,7 +602,7 @@ class Context:
                         dep_entry.last_used_rev = rev
                         to_send = dep_entry.value
                     elif child in on_stack:
-                        if verifying and stack.index(child) < stack_start:
+                        if verify_floors and stack.index(child) < verify_floors[-1]:
                             raise _VerifyCycle(child)
                         to_send = self._on_cycle(
                             child, demanded.iterate, frames, frame_deps, stack_start

@@ -1178,3 +1178,103 @@ def test_reentrant_mutations_raise_runtime_error() -> None:
 
     ctx.set(trigger, False)
     assert ctx.get(parent) == 2.0
+
+
+def test_nested_iterate_hitting_outer_fp_cut_during_verify() -> None:
+    bias = Val(1.0, name="bias")
+
+    @Fn.define(name="c")
+    def c() -> Effect[float]:
+        return 1.0 + 0.2 * (yield from get(b))
+
+    @Fn.define(name="b")
+    def b() -> Effect[float]:
+        c_val = yield from get(c, seed=0.0, distance=abs_distance)
+        d_val = yield from get(d, seed=0.0, distance=abs_distance)
+        return 0.2 * c_val + 0.2 * d_val
+
+    @Fn.define(name="d")
+    def d() -> Effect[float]:
+        return 0.2 * (yield from get(b)) + (yield from get(bias))
+
+    @Fn.define(name="top")
+    def top() -> Effect[float]:
+        return (yield from get(c)) + 10.0
+
+    ctx = Context()
+    assert ctx.get(top) == pytest.approx(Context().get(top))
+
+    ctx.set(bias, 3.0)
+    fresh = Context()
+    fresh.set(bias, 3.0)
+    assert ctx.get(top) == pytest.approx(fresh.get(top))
+
+
+def test_inner_iterate_hitting_outer_non_fp_cell_during_verify_raises_cycle_error() -> None:
+    link = Val(False, name="link")
+
+    @Fn.define(name="c")
+    def c() -> Effect[float]:
+        return 1.0 + (yield from get(b))
+
+    @Fn.define(name="b")
+    def b() -> Effect[float]:
+        d_val = yield from get(d, seed=0.0, distance=abs_distance)
+        if (yield from get(link)):
+            return d_val + (yield from get(c))
+        return 0.2 * d_val
+
+    @Fn.define(name="d")
+    def d() -> Effect[float]:
+        return 0.2 * (yield from get(b)) + 1.0
+
+    @Fn.define(name="top")
+    def top() -> Effect[float]:
+        return (yield from get(c)) + 10.0
+
+    ctx = Context()
+    assert ctx.get(top) == pytest.approx(Context().get(top))
+
+    ctx.set(link, True)
+    fresh = Context()
+    fresh.set(link, True)
+    with pytest.raises(CycleError):
+        fresh.get(top)
+    with pytest.raises(CycleError):
+        ctx.get(top)
+
+
+def test_active_fp_cut_verifying_cached_branch_preserves_second_iterate_spec() -> None:
+    link = Val(False, name="link")
+
+    @Fn.define(name="c")
+    def c() -> Effect[float]:
+        x_val = yield from get(x)
+        if (yield from get(link)):
+            d_val = yield from get(d)
+            return 0.5 * (x_val + d_val)
+        return 0.5 * x_val
+
+    @Fn.define(name="x")
+    def x() -> Effect[float]:
+        return 0.0 * (yield from get(c, seed=0.0, distance=abs_distance, max_iter=1))
+
+    @Fn.define(name="d")
+    def d() -> Effect[float]:
+        return (yield from get(e, seed=100.0, distance=abs_distance, tol=1e-6, max_iter=1))
+
+    @Fn.define(name="e")
+    def e() -> Effect[float]:
+        return 0.0 * (yield from get(c))
+
+    ctx = Context()
+    assert ctx.get(c) == 0.0
+    assert ctx.get(d) == 0.0
+
+    ctx.set(link, True)
+    fresh = Context()
+    fresh.set(link, True)
+    with pytest.raises(ConvergenceError):
+        fresh.get(c)
+    with pytest.raises(ConvergenceError):
+        ctx.get(c)
