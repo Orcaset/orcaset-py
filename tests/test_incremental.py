@@ -23,6 +23,7 @@ from orcaset import (
     Na,
     Period,
     Series,
+    Thunk,
     Val,
     abs_distance,
     continue_series,
@@ -1278,3 +1279,150 @@ def test_active_fp_cut_verifying_cached_branch_preserves_second_iterate_spec() -
         fresh.get(c)
     with pytest.raises(ConvergenceError):
         ctx.get(c)
+
+
+def test_deep_interleaved_verify_and_recompute_no_recursion_error() -> None:
+    month = relativedelta(months=1)
+    prior_month = relativedelta(months=-1)
+    first_month = Period(date(2026, 1, 1), date(2026, 2, 1))
+    growth_rate = Val(0.01, name="Growth rate")
+    unrelated = Val(0.0, name="Unrelated")
+    calls = 0
+
+    @Series.define(accrue(YF.act360), seed=first_month, name="Opening")
+    def opening(period: Period) -> tuple[Period, Thunk[float], Period]:
+        def amount() -> Effect[float]:
+            if period == first_month:
+                return 100.0
+            prior = yield from get_at(line_item, period.from_start(prior_month))
+            if isna(prior):
+                raise ValueError(f"Missing prior-month amount for {period}")
+            return prior
+
+        return period, Thunk(amount), period.from_end(month)
+
+    @Series.define(accrue(YF.act360), seed=first_month, name="Line item")
+    def line_item(period: Period) -> tuple[Period, Thunk[float], Period]:
+        def amount() -> Effect[float]:
+            nonlocal calls
+            calls += 1
+            gr = yield from get(growth_rate)
+            base = yield from get_at(opening, period)
+            if isna(base):
+                raise ValueError(f"Missing opening amount for {period}")
+            return base + gr
+
+        return period, Thunk(amount), period.from_end(month)
+
+    target = first_month.shift(relativedelta(months=1000))
+    ctx = Context()
+    assert ctx.get_at(line_item, target) == pytest.approx(100.0 + 1001 * 0.01)
+    assert calls == 1001
+
+    ctx.set(growth_rate, 0.001)
+    updated = ctx.get_at(line_item, target)
+    assert calls == 2002
+    fresh = Context()
+    fresh.set(growth_rate, 0.001)
+    expected = fresh.get_at(line_item, target)
+    assert updated == pytest.approx(expected)
+    assert calls == 3003
+
+    ctx.set(unrelated, 1.0)
+    assert ctx.get_at(line_item, target) == pytest.approx(expected)
+    assert calls == 3003
+
+
+def test_deep_interleaved_verify_recompute_with_early_cutoff() -> None:
+    delta = Val(2.0, name="delta")
+    links = 800
+    clamp_at = 450
+    mid_calls = [0] * links
+    wrap_calls = [0] * links
+
+    def make_pair(idx: int, prev: Fn[float] | None) -> tuple[Fn[float], Fn[float]]:
+        def mid_fn() -> Effect[float]:
+            mid_calls[idx] += 1
+            if idx <= clamp_at:
+                step = yield from get(delta)
+                if prev is None:
+                    return 100.0 + step
+                base = yield from get(prev)
+                if idx == clamp_at:
+                    return min(base + step, 1500.0)
+                return base + step
+            assert prev is not None
+            return (yield from get(prev)) + 1.0
+
+        mid = Fn(mid_fn, name=f"mid_{idx}")
+
+        def wrap_fn() -> Effect[float]:
+            wrap_calls[idx] += 1
+            return (yield from get(mid))
+
+        wrap = Fn(wrap_fn, name=f"wrap_{idx}")
+        return mid, wrap
+
+    prev_wrap: Fn[float] | None = None
+    for i in range(links):
+        _, prev_wrap = make_pair(i, prev_wrap)
+    assert prev_wrap is not None
+
+    tail_len = links - 1 - clamp_at
+    ctx = Context()
+    assert ctx.get(prev_wrap) == pytest.approx(100.0 + (clamp_at + 1) * 2.0 + tail_len)
+
+    ctx.set(delta, 4.0)
+    assert ctx.get(prev_wrap) == pytest.approx(1500.0 + tail_len)
+    assert all(c == 2 for c in mid_calls)
+    assert all(c == 2 for c in wrap_calls)
+
+    ctx.set(delta, 5.0)
+    assert ctx.get(prev_wrap) == pytest.approx(1500.0 + tail_len)
+    assert all(c == 3 for c in mid_calls[: clamp_at + 1])
+    assert all(c == 2 for c in mid_calls[clamp_at + 1 :])
+    assert all(c == 2 for c in wrap_calls[clamp_at:])
+
+
+def test_interleaved_verify_recompute_forming_cycle_across_multiple_verify_frames() -> None:
+    trigger = Val(False, name="trigger")
+
+    @Fn.define(name="a")
+    def a() -> Effect[float]:
+        if (yield from get(trigger)):
+            return 1.0 + 0.25 * (yield from get(b, seed=0.0, distance=abs_distance))
+        return 1.0
+
+    @Fn.define(name="b")
+    def b() -> Effect[float]:
+        return (yield from get(c))
+
+    @Fn.define(name="c")
+    def c() -> Effect[float]:
+        if (yield from get(trigger)):
+            return 2.0 + 0.25 * (yield from get(d))
+        return 2.0
+
+    @Fn.define(name="d")
+    def d() -> Effect[float]:
+        return (yield from get(e))
+
+    @Fn.define(name="e")
+    def e() -> Effect[float]:
+        if (yield from get(trigger)):
+            return 0.5 * (yield from get(a))
+        return 3.0
+
+    ctx = Context()
+    assert ctx.get(a) == 1.0
+    assert ctx.get(b) == 2.0
+    assert ctx.get(d) == 3.0
+
+    ctx.set(trigger, True)
+    fresh = Context()
+    fresh.set(trigger, True)
+    assert ctx.get(a) == pytest.approx(fresh.get(a))
+    assert ctx.get(b) == pytest.approx(fresh.get(b))
+    assert ctx.get(c) == pytest.approx(fresh.get(c))
+    assert ctx.get(d) == pytest.approx(fresh.get(d))
+    assert ctx.get(e) == pytest.approx(fresh.get(e))
