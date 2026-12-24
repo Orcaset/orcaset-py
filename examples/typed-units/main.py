@@ -50,10 +50,14 @@ class EUR:
 
 # ---- Define constant value series ----
 usd_product = Series.of(
-    query.exact, pairs=list(zip(Period.seq(MODEL_START, MONTH), [USD(100.0)])), name="USD product revenue"
+    query.exact,
+    pairs=list(zip(Period.seq(MODEL_START, MONTH), [USD(100.0)])),
+    name="USD product revenue",
 )
 usd_services = Series.of(
-    query.exact, pairs=list(zip(Period.seq(MODEL_START, MONTH), [USD(25.0)])), name="USD services revenue"
+    query.exact,
+    pairs=list(zip(Period.seq(MODEL_START, MONTH), [USD(25.0)])),
+    name="USD services revenue",
 )
 eur_revenue = Series.of(
     query.exact, pairs=list(zip(Period.seq(MODEL_START, MONTH), [EUR(80.0)])), name="EUR revenue"
