@@ -172,6 +172,14 @@ class _SCC:
 
 
 @dataclass(slots=True)
+class _ComputeFrame:
+    cell: RuleKey
+    gen: Effect[Any]
+    deps: dict[RuleKey, None]
+    to_send: Any = None
+
+
+@dataclass(slots=True)
 class _VerifyFrame:
     cell: RuleKey
     verified_at: int
@@ -179,6 +187,14 @@ class _VerifyFrame:
     index: int = 0
     scc: _SCC | None = None
     expanded_scc: bool = False
+    iterate: Iterate[Any] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _VerifyFloor:
+    token: int
+    work_index: int
+    stack_floor: int
 
 
 class _VerifyCycle(Exception):
@@ -210,7 +226,7 @@ class Context:
         self._sccs: dict[RuleKey, _SCC] = {}
         self._targets: dict[int, Target] = {}
         self._verifying: dict[RuleKey, tuple[int, int]] = {}
-        self._verify_floors: list[int] = []
+        self._verify_floors: list[_VerifyFloor] = []
         self._old_entries: dict[RuleKey, _Cell] = {}
         self._stack: list[RuleKey] = []
         self._on_stack: set[RuleKey] = set()
@@ -390,130 +406,6 @@ class Context:
             if old is not None:
                 self._old_entries.setdefault(cell, old)
 
-    def _verify_cell(self, root: RuleKey) -> bool:
-        cells = self._cells
-        root_entry = cells.get(root)
-        if root_entry is None:
-            return False
-        rev = self._revision
-        if root_entry.verified_at == rev:
-            root_entry.last_used_rev = rev
-            return True
-
-        v_stack: list[_VerifyFrame] = []
-        token = id(v_stack)
-        verifying = self._verifying
-        sccs = self._sccs
-        on_stack = self._on_stack
-
-        def push_frame(cell: RuleKey, entry: _Cell) -> None:
-            scc = sccs.get(cell)
-            idx = len(v_stack)
-            frame = _VerifyFrame(
-                cell=cell,
-                verified_at=entry.verified_at,
-                deps=entry.deps,
-                scc=scc,
-            )
-            v_stack.append(frame)
-            if scc is not None:
-                for member in scc.members:
-                    verifying[member] = (token, idx)
-            else:
-                verifying[cell] = (token, idx)
-
-        def pop_frame() -> _VerifyFrame:
-            frame = v_stack.pop()
-            if frame.scc is not None:
-                for member in frame.scc.members:
-                    verifying.pop(member, None)
-            else:
-                verifying.pop(frame.cell, None)
-            return frame
-
-        push_frame(root, root_entry)
-        self._verify_floors.append(len(self._stack))
-        try:
-            while v_stack:
-                frame = v_stack[-1]
-                if frame.index == len(frame.deps):
-                    pop_frame()
-                    if frame.scc is not None:
-                        frame.scc.verified_at = rev
-                        for member in frame.scc.members:
-                            m_entry = cells[member]
-                            m_entry.verified_at = rev
-                            m_entry.last_used_rev = rev
-                    else:
-                        f_entry = cells[frame.cell]
-                        f_entry.verified_at = rev
-                        f_entry.last_used_rev = rev
-                    continue
-
-                dep = frame.deps[frame.index]
-                if frame.scc is not None and dep in frame.scc.members:
-                    if not frame.expanded_scc:
-                        checked = set(frame.deps[: frame.index])
-                        extra = tuple(d for d in frame.scc.external_deps if d not in checked)
-                        frame.deps = (*frame.deps[: frame.index], *extra)
-                        frame.expanded_scc = True
-                    else:
-                        frame.index += 1
-                    continue
-
-                if dep in on_stack:
-                    pass
-                elif dep in verifying:
-                    owner = verifying[dep]
-                    if owner[0] != token:
-                        while v_stack:
-                            self._evict_cell(pop_frame().cell)
-                        raise _VerifyCycle(dep)
-                    target_idx = owner[1]
-                    while len(v_stack) - 1 > target_idx:
-                        self._evict_cell(pop_frame().cell)
-                else:
-                    dep_entry = cells.get(dep)
-                    if dep_entry is None:
-                        pass
-                    elif dep_entry.verified_at == rev:
-                        dep_entry.last_used_rev = rev
-                        if dep_entry.changed_at <= frame.verified_at:
-                            frame.index += 1
-                            continue
-                    else:
-                        push_frame(dep, dep_entry)
-                        continue
-
-                recompute_frame = pop_frame()
-                self._evict_cell(recompute_frame.cell)
-                if not v_stack:
-                    return False
-
-                while True:
-                    try:
-                        self._eval_cell(recompute_frame.cell)
-                        break
-                    except _VerifyCycle as exc:
-                        owner = verifying.get(exc.cell)
-                        if owner is None or owner[0] != token:
-                            while v_stack:
-                                self._evict_cell(pop_frame().cell)
-                            raise
-                        target_idx = owner[1]
-                        while len(v_stack) - 1 > target_idx:
-                            self._evict_cell(pop_frame().cell)
-                        recompute_frame = pop_frame()
-                        self._evict_cell(recompute_frame.cell)
-                        if not v_stack:
-                            return False
-        finally:
-            self._verify_floors.pop()
-            while v_stack:
-                pop_frame()
-
-        return True
-
     def _resolve[V](
         self,
         target: Target,
@@ -523,137 +415,250 @@ class Context:
         cell: RuleKey = (target._id, key)
         targets = self._targets
         targets[target._id] = target
+        stack = self._stack
         on_stack = self._on_stack
         cells = self._cells
         overrides = self._overrides
         verifying = self._verifying
         verify_floors = self._verify_floors
+        sccs = self._sccs
+        pending_spec = self._pending_spec
         rev = self._revision
 
         if cell in on_stack:
-            if verify_floors and self._stack.index(cell) < verify_floors[-1]:
+            if verify_floors and stack.index(cell) < verify_floors[-1].stack_floor:
                 raise _VerifyCycle(cell)
             self._raise_cycle(cell)
         if cell in verifying:
             raise _VerifyCycle(cell)
 
         entry = cells.get(cell)
-        if entry is not None:
-            if entry.verified_at == rev:
-                entry.last_used_rev = rev
-                return cast(V, entry.value)
-            if self._verify_cell(cell):
-                return cast(V, cells[cell].value)
+        if entry is not None and entry.verified_at == rev:
+            entry.last_used_rev = rev
+            return cast(V, entry.value)
 
-        override = overrides.get(cell, _MISSING)
-        if override is not _MISSING:
-            return cast(V, self._commit(cell, override, ()))
+        initial_gen: Effect[Any] | None = None
+        if entry is None:
+            override = overrides.get(cell, _MISSING)
+            if override is not _MISSING:
+                return cast(V, self._commit(cell, override, ()))
+            result = compute()
+            if result.__class__ is not GeneratorType and not isinstance(result, Generator):
+                return cast(V, self._commit(cell, result, ()))
+            initial_gen = result
 
-        result = compute()
-        if result.__class__ is not GeneratorType and not isinstance(result, Generator):
-            return cast(V, self._commit(cell, result, ()))
-
-        # Suspending scheduler: each frame is a paused ``compute`` generator.
-        # Yielded ``Demand``s either resolve from cache immediately or push a
-        # new frame; finished frames send their return value back into the
-        # frame that demanded them. Acyclic ``compute`` bodies run exactly
-        # once per cell. On a cycle, any executed ``Iterate`` spec in the
-        # component can cut it; the scheduler iterates until every seeded
-        # cell observed this iteration is within its tolerance.
-        stack = self._stack
-        pending_spec = self._pending_spec
         stack_start = len(stack)
+        work: list[_ComputeFrame | _VerifyFrame] = []
+        token = id(work)
 
-        frames: list[Effect[Any]] = [result]
-        frame_deps: list[dict[RuleKey, None]] = [{}]
-        stack.append(cell)
-        on_stack.add(cell)
-        deps = frame_deps[-1]
-        send = result.send
-        to_send: Any = None
-        try:
-            while True:
-                try:
-                    demanded = send(to_send)
-                except StopIteration as stop:
-                    finished = stack.pop()
-                    on_stack.discard(finished)
-                    frames.pop()
-                    finished_deps = tuple(frame_deps.pop())
-                    to_send = self._commit(finished, stop.value, finished_deps)
-                    if not frames:
-                        break
-                    send = frames[-1].send
-                    deps = frame_deps[-1]
+        def push_verify(
+            vcell: RuleKey,
+            ventry: _Cell,
+            iterate: Iterate[Any] | None = None,
+        ) -> None:
+            scc = sccs.get(vcell)
+            idx = len(work)
+            work.append(
+                _VerifyFrame(
+                    cell=vcell,
+                    verified_at=ventry.verified_at,
+                    deps=ventry.deps,
+                    scc=scc,
+                    iterate=iterate,
+                )
+            )
+            verify_floors.append(_VerifyFloor(token=token, work_index=idx, stack_floor=len(stack)))
+            if scc is not None:
+                for member in scc.members:
+                    verifying[member] = (token, idx)
+            else:
+                verifying[vcell] = (token, idx)
+
+        def pop_verify() -> _VerifyFrame:
+            frame = work.pop()
+            assert isinstance(frame, _VerifyFrame)
+            verify_floors.pop()
+            if frame.scc is not None:
+                for member in frame.scc.members:
+                    verifying.pop(member, None)
+            else:
+                verifying.pop(frame.cell, None)
+            return frame
+
+        def push_compute(ccell: RuleKey, gen: Effect[Any]) -> None:
+            work.append(_ComputeFrame(cell=ccell, gen=gen, deps={}))
+            stack.append(ccell)
+            on_stack.add(ccell)
+
+        def pop_compute_abort() -> None:
+            frame = work.pop()
+            assert isinstance(frame, _ComputeFrame)
+            stack.pop()
+            on_stack.discard(frame.cell)
+            pending_spec.pop(frame.cell, None)
+            frame.gen.close()
+
+        def deliver(value: Any) -> None:
+            if work and isinstance(work[-1], _ComputeFrame):
+                work[-1].to_send = value
+
+        def start_cell(scell: RuleKey, iterate: Iterate[Any] | None = None) -> None:
+            cell_override = overrides.get(scell, _MISSING)
+            if cell_override is not _MISSING:
+                deliver(self._commit(scell, cell_override, ()))
+                return
+            started = _start(targets[scell[0]], scell[1])
+            if started.__class__ is GeneratorType or isinstance(started, Generator):
+                if iterate is not None:
+                    pending_spec.setdefault(scell, iterate)
+                push_compute(scell, started)
+            else:
+                deliver(self._commit(scell, started, ()))
+
+        def unwind_to_verify(target_work_idx: int) -> None:
+            while len(work) - 1 > target_work_idx:
+                if isinstance(work[-1], _ComputeFrame):
+                    pop_compute_abort()
                 else:
-                    dep_target = demanded.target
-                    dep_key = demanded.key
-                    # ``_UNIT`` is private, so only an unkeyed ``Rule`` is demanded with it.
-                    child: RuleKey = (
-                        dep_target._cell  # type: ignore[missing-attribute]
-                        if dep_key is _UNIT
-                        else (dep_target._id, dep_key)
-                    )
-                    targets[dep_target._id] = dep_target
-                    deps[child] = None
+                    self._evict_cell(pop_verify().cell)
+            stale = pop_verify()
+            self._evict_cell(stale.cell)
+            start_cell(stale.cell, stale.iterate)
 
-                    dep_entry = cells.get(child)
-                    if dep_entry is not None and dep_entry.verified_at == rev:
-                        dep_entry.last_used_rev = rev
-                        to_send = dep_entry.value
-                    elif child in on_stack:
-                        if verify_floors and stack.index(child) < verify_floors[-1]:
-                            raise _VerifyCycle(child)
-                        to_send = self._on_cycle(
-                            child, demanded.iterate, frames, frame_deps, stack_start
-                        )
-                        if not frames:
-                            break
-                        send = frames[-1].send
-                        deps = frame_deps[-1]
-                    elif child in verifying:
-                        raise _VerifyCycle(child)
+        def abort_work_for_verify_cycle() -> None:
+            while work:
+                if isinstance(work[-1], _ComputeFrame):
+                    pop_compute_abort()
+                else:
+                    self._evict_cell(pop_verify().cell)
+
+        def handle_on_stack_floor(on_stack_idx: int) -> bool:
+            if not verify_floors or on_stack_idx >= verify_floors[-1].stack_floor:
+                return False
+            for fl in verify_floors:
+                if fl.stack_floor > on_stack_idx:
+                    if fl.token != token:
+                        abort_work_for_verify_cycle()
+                        raise _VerifyCycle(stack[on_stack_idx])
+                    unwind_to_verify(fl.work_index)
+                    return True
+            return False
+
+        try:
+            if initial_gen is not None:
+                push_compute(cell, initial_gen)
+            else:
+                assert entry is not None
+                push_verify(cell, entry)
+
+            while work:
+                top = work[-1]
+                if isinstance(top, _ComputeFrame):
+                    to_send = top.to_send
+                    top.to_send = None
+                    try:
+                        demanded = top.gen.send(to_send)
+                    except StopIteration as stop:
+                        work.pop()
+                        stack.pop()
+                        on_stack.discard(top.cell)
+                        deliver(self._commit(top.cell, stop.value, tuple(top.deps)))
                     else:
-                        verified = False
-                        if dep_entry is not None:
-                            try:
-                                verified = self._verify_cell(child)
-                            except _VerifyCycle as exc:
-                                if exc.cell in on_stack and stack.index(exc.cell) >= stack_start:
-                                    self._evict_cell(child)
-                                    verified = False
+                        dep_target = demanded.target
+                        dep_key = demanded.key
+                        child: RuleKey = (dep_target._id, dep_key)
+                        targets[dep_target._id] = dep_target
+                        top.deps[child] = None
+
+                        dep_entry = cells.get(child)
+                        if dep_entry is not None and dep_entry.verified_at == rev:
+                            dep_entry.last_used_rev = rev
+                            top.to_send = dep_entry.value
+                        elif child in on_stack:
+                            idx = stack.index(child)
+                            if not handle_on_stack_floor(idx):
+                                try:
+                                    value = self._on_cycle(
+                                        child, demanded.iterate, work, stack_start
+                                    )
+                                except _VerifyCycle as exc:
+                                    owner = verifying.get(exc.cell)
+                                    if owner is not None and owner[0] == token:
+                                        unwind_to_verify(owner[1])
+                                    elif exc.cell in on_stack and handle_on_stack_floor(
+                                        stack.index(exc.cell)
+                                    ):
+                                        pass
+                                    else:
+                                        abort_work_for_verify_cycle()
+                                        raise
                                 else:
-                                    raise
-                        if verified:
-                            to_send = cells[child].value
-                        else:
-                            child_override = overrides.get(child, _MISSING)
-                            if child_override is not _MISSING:
-                                to_send = self._commit(child, child_override, ())
+                                    deliver(value)
+                        elif child in verifying:
+                            owner = verifying[child]
+                            if owner[0] == token:
+                                unwind_to_verify(owner[1])
                             else:
-                                if demanded.iterate is not None:
-                                    pending_spec.setdefault(child, demanded.iterate)
-                                started = _start(dep_target, dep_key)
-                                if started.__class__ is GeneratorType or isinstance(
-                                    started, Generator
-                                ):
-                                    stack.append(child)
-                                    on_stack.add(child)
-                                    frames.append(started)
-                                    frame_deps.append({})
-                                    send = started.send
-                                    deps = frame_deps[-1]
-                                    to_send = None
-                                else:
-                                    # A plain value needs no frame: memoize it directly.
-                                    to_send = self._commit(child, started, ())
+                                abort_work_for_verify_cycle()
+                                raise _VerifyCycle(child)
+                        elif dep_entry is not None:
+                            push_verify(child, dep_entry, demanded.iterate)
+                        else:
+                            start_cell(child, demanded.iterate)
+                else:
+                    if top.index == len(top.deps):
+                        done_frame = pop_verify()
+                        if done_frame.scc is not None:
+                            done_frame.scc.verified_at = rev
+                            for member in done_frame.scc.members:
+                                m_entry = cells[member]
+                                m_entry.verified_at = rev
+                                m_entry.last_used_rev = rev
+                        else:
+                            f_entry = cells[done_frame.cell]
+                            f_entry.verified_at = rev
+                            f_entry.last_used_rev = rev
+                        deliver(cells[done_frame.cell].value)
+                        continue
+
+                    dep = top.deps[top.index]
+                    if top.scc is not None and dep in top.scc.members:
+                        if not top.expanded_scc:
+                            checked = set(top.deps[: top.index])
+                            extra = tuple(d for d in top.scc.external_deps if d not in checked)
+                            top.deps = (*top.deps[: top.index], *extra)
+                            top.expanded_scc = True
+                        else:
+                            top.index += 1
+                        continue
+
+                    if dep in on_stack:
+                        handle_on_stack_floor(stack.index(dep))
+                    elif dep in verifying:
+                        owner = verifying[dep]
+                        if owner[0] == token:
+                            unwind_to_verify(owner[1])
+                        else:
+                            abort_work_for_verify_cycle()
+                            raise _VerifyCycle(dep)
+                    else:
+                        dep_entry = cells.get(dep)
+                        if dep_entry is None:
+                            unwind_to_verify(len(work) - 1)
+                        elif dep_entry.verified_at == rev:
+                            dep_entry.last_used_rev = rev
+                            if dep_entry.changed_at <= top.verified_at:
+                                top.index += 1
+                            else:
+                                unwind_to_verify(len(work) - 1)
+                        else:
+                            push_verify(dep, dep_entry)
         finally:
-            for frame in reversed(frames):
-                frame.close()
-            for stale in stack[stack_start:]:
-                on_stack.discard(stale)
-                pending_spec.pop(stale, None)
-            del stack[stack_start:]
+            while work:
+                if isinstance(work[-1], _ComputeFrame):
+                    pop_compute_abort()
+                else:
+                    pop_verify()
 
         return cast(V, cells[cell].value)
 
@@ -661,8 +666,7 @@ class Context:
         self,
         child: RuleKey,
         iterate: Iterate[Any] | None,
-        frames: list[Effect[Any]],
-        frame_deps: list[dict[RuleKey, None]],
+        work: list[_ComputeFrame | _VerifyFrame],
         stack_start: int,
     ) -> Any:
         cycle_start = self._stack.index(child)
@@ -677,7 +681,7 @@ class Context:
             self._raise_cycle(child)
         if cycle_start < stack_start:
             self._raise_cycle(child)
-        self._unwind(cycle_start, frames, frame_deps)
+        self._unwind(cycle_start, work)
         cut = child if child in specs else next(cell for cell in reversed(cycle) if cell in specs)
         return self._iterate_scc(child, cut, specs)
 
@@ -699,15 +703,15 @@ class Context:
     def _unwind(
         self,
         cycle_start: int,
-        frames: list[Effect[Any]],
-        frame_deps: list[dict[RuleKey, None]],
+        work: list[_ComputeFrame | _VerifyFrame],
     ) -> None:
         while len(self._stack) > cycle_start:
-            frames.pop().close()
-            frame_deps.pop()
+            frame = work.pop()
+            assert isinstance(frame, _ComputeFrame)
             unwound = self._stack.pop()
             self._on_stack.discard(unwound)
             self._pending_spec.pop(unwound, None)
+            frame.gen.close()
 
     def _inject(self, fp: _FixedPoint, specs: dict[RuleKey, Iterate[Any]]) -> Any:
         for cell, spec in specs.items():
