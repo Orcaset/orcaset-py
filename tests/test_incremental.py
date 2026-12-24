@@ -389,6 +389,41 @@ def test_early_cutoff_uncomparable_eq_objects() -> None:
     assert same_calls == 1
 
 
+def test_raising_eq_counts_as_changed() -> None:
+    class _CurrencyMismatch(Exception):
+        pass
+
+    class _Money:
+        def __init__(self, amount: float, currency: str) -> None:
+            self.amount = amount
+            self.currency = currency
+
+        def __eq__(self, other: object) -> bool:
+            assert isinstance(other, _Money)
+            if self.currency != other.currency:
+                raise _CurrencyMismatch
+            return self.amount == other.amount
+
+    price = Val(_Money(1.0, "USD"), name="price")
+
+    @Fn.define(name="doubled")
+    def doubled() -> Effect[_Money]:
+        value = yield from get(price)
+        return _Money(2.0 * value.amount, value.currency)
+
+    @Fn.define(name="label")
+    def label() -> Effect[str]:
+        value = yield from get(doubled)
+        return f"{value.amount} {value.currency}"
+
+    ctx = Context()
+    assert ctx.get(label) == "2.0 USD"
+
+    ctx.set(price, _Money(1.0, "EUR"))
+    assert ctx.get(price).currency == "EUR"
+    assert ctx.get(label) == "2.0 EUR"
+
+
 def test_ordered_deps_skip_dead_branch_that_would_raise() -> None:
     use_div = Val(True, name="use_div")
     denom = Val(2.0, name="denom")
@@ -891,6 +926,82 @@ def test_cycle_disappearing_when_guard_lives_in_other_scc_member() -> None:
     ctx.set(denom, 0.0)
     assert ctx.get(a) == 0.0
     assert dead_calls == dead_after_init
+
+
+@pytest.mark.parametrize("entry", ["a", "b"])
+def test_cycle_verification_ignores_error_behind_guard_on_cyclic_value(entry: str) -> None:
+    x = Val(1.0, name="x")
+    denom = Val(1.0, name="denom")
+
+    @Fn.define(name="ratio")
+    def ratio() -> Effect[float]:
+        return 1.0 / (yield from get(denom))
+
+    @Fn.define(name="a")
+    def a() -> Effect[float]:
+        b_val = yield from get(b, seed=0.0, distance=abs_distance)
+        return 0.1 * b_val + (yield from get(x))
+
+    @Fn.define(name="b")
+    def b() -> Effect[float]:
+        a_val = yield from get(a, seed=0.0, distance=abs_distance)
+        if a_val > 0.0:
+            return 0.1 * a_val + (yield from get(ratio))
+        return 0.1 * a_val
+
+    rule = {"a": a, "b": b}[entry]
+    ctx = Context()
+    ctx.get(rule)
+
+    # The new ``x`` turns the guard off, so the failing ``ratio`` is unreachable.
+    ctx.set(x, -10.0)
+    ctx.set(denom, 0.0)
+    fresh = Context()
+    fresh.set(x, -10.0)
+    fresh.set(denom, 0.0)
+    assert ctx.get(rule) == pytest.approx(fresh.get(rule))
+    assert not ctx.depends_on(rule, ratio)
+
+    # With the guard back on, the same error is real and must surface.
+    ctx.set(x, 1.0)
+    with pytest.raises(ZeroDivisionError):
+        ctx.get(rule)
+    ctx.set(denom, 1.0)
+    assert ctx.get(rule) == pytest.approx(Context().get(rule))
+
+
+def test_real_error_below_chained_cycles_surfaces_without_repeated_work() -> None:
+    periods = 200
+    rate = Val(0.01, name="rate")
+    divisor = Val(1.0, name="divisor")
+    calls = 0
+
+    @KeyedFn.define(name="debt")
+    def debt(n: int) -> Effect[float]:
+        nonlocal calls
+        calls += 1
+        if n == 0:
+            return 100.0 / (yield from get(divisor))
+        begin = yield from get_at(debt, n - 1)
+        return begin + (yield from get_at(interest, n))
+
+    @KeyedFn.define(name="interest")
+    def interest(n: int) -> Effect[float]:
+        begin = yield from get_at(debt, n - 1)
+        end = yield from get_at(debt, n, seed=0.0, distance=abs_distance)
+        return 0.5 * (begin + end) * (yield from get(rate))
+
+    ctx = Context()
+    expected = ctx.get_at(debt, periods)
+
+    ctx.set(divisor, 0.0)
+    calls = 0
+    with pytest.raises(ZeroDivisionError):
+        ctx.get_at(debt, periods)
+    assert calls <= 2 * (periods + 1)
+
+    ctx.set(divisor, 1.0)
+    assert ctx.get_at(debt, periods) == pytest.approx(expected)
 
 
 @pytest.mark.parametrize("iterate_on_forward_only", [False, True])

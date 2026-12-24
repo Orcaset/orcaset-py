@@ -151,7 +151,7 @@ def _values_equal(old: Any, new: Any) -> bool:
         return False
     try:
         return bool(old == new)
-    except TypeError, ValueError:
+    except Exception:  # noqa: BLE001 -- user-defined ``__eq__`` may raise anything
         return False
 
 
@@ -544,6 +544,17 @@ class Context:
                     return True
             return False
 
+        def retry_unordered_scc() -> bool:
+            # An expanded component checks its external deps as a flat union,
+            # so one that failed may sit behind a guard that is now off.
+            # Re-solving demands only what is still reachable. Start from the
+            # outermost component so a real error is recomputed only once.
+            for idx, frame in enumerate(work):
+                if isinstance(frame, _VerifyFrame) and frame.expanded_scc:
+                    unwind_to_verify(idx)
+                    return True
+            return False
+
         try:
             if initial_gen is not None:
                 push_compute(cell, initial_gen)
@@ -552,107 +563,111 @@ class Context:
                 push_verify(cell, entry)
 
             while work:
-                top = work[-1]
-                if isinstance(top, _ComputeFrame):
-                    to_send = top.to_send
-                    top.to_send = None
-                    try:
-                        demanded = top.gen.send(to_send)
-                    except StopIteration as stop:
-                        work.pop()
-                        stack.pop()
-                        on_stack.discard(top.cell)
-                        deliver(self._commit(top.cell, stop.value, tuple(top.deps)))
-                    else:
-                        dep_target = demanded.target
-                        dep_key = demanded.key
-                        child: RuleKey = (dep_target._id, dep_key)
-                        targets[dep_target._id] = dep_target
-                        top.deps[child] = None
+                try:
+                    top = work[-1]
+                    if isinstance(top, _ComputeFrame):
+                        to_send = top.to_send
+                        top.to_send = None
+                        try:
+                            demanded = top.gen.send(to_send)
+                        except StopIteration as stop:
+                            work.pop()
+                            stack.pop()
+                            on_stack.discard(top.cell)
+                            deliver(self._commit(top.cell, stop.value, tuple(top.deps)))
+                        else:
+                            dep_target = demanded.target
+                            dep_key = demanded.key
+                            child: RuleKey = (dep_target._id, dep_key)
+                            targets[dep_target._id] = dep_target
+                            top.deps[child] = None
 
-                        dep_entry = cells.get(child)
-                        if dep_entry is not None and dep_entry.verified_at == rev:
-                            dep_entry.last_used_rev = rev
-                            top.to_send = dep_entry.value
-                        elif child in on_stack:
-                            idx = stack.index(child)
-                            if not handle_on_stack_floor(idx):
-                                try:
-                                    value = self._on_cycle(
-                                        child, demanded.iterate, work, stack_start
-                                    )
-                                except _VerifyCycle as exc:
-                                    owner = verifying.get(exc.cell)
-                                    if owner is not None and owner[0] == token:
-                                        unwind_to_verify(owner[1])
-                                    elif exc.cell in on_stack and handle_on_stack_floor(
-                                        stack.index(exc.cell)
-                                    ):
-                                        pass
+                            dep_entry = cells.get(child)
+                            if dep_entry is not None and dep_entry.verified_at == rev:
+                                dep_entry.last_used_rev = rev
+                                top.to_send = dep_entry.value
+                            elif child in on_stack:
+                                idx = stack.index(child)
+                                if not handle_on_stack_floor(idx):
+                                    try:
+                                        value = self._on_cycle(
+                                            child, demanded.iterate, work, stack_start
+                                        )
+                                    except _VerifyCycle as exc:
+                                        owner = verifying.get(exc.cell)
+                                        if owner is not None and owner[0] == token:
+                                            unwind_to_verify(owner[1])
+                                        elif exc.cell in on_stack and handle_on_stack_floor(
+                                            stack.index(exc.cell)
+                                        ):
+                                            pass
+                                        else:
+                                            abort_work_for_verify_cycle()
+                                            raise
                                     else:
-                                        abort_work_for_verify_cycle()
-                                        raise
+                                        deliver(value)
+                            elif child in verifying:
+                                owner = verifying[child]
+                                if owner[0] == token:
+                                    unwind_to_verify(owner[1])
                                 else:
-                                    deliver(value)
-                        elif child in verifying:
-                            owner = verifying[child]
+                                    abort_work_for_verify_cycle()
+                                    raise _VerifyCycle(child)
+                            elif dep_entry is not None:
+                                push_verify(child, dep_entry, demanded.iterate)
+                            else:
+                                start_cell(child, demanded.iterate)
+                    else:
+                        if top.index == len(top.deps):
+                            done_frame = pop_verify()
+                            if done_frame.scc is not None:
+                                done_frame.scc.verified_at = rev
+                                for member in done_frame.scc.members:
+                                    m_entry = cells[member]
+                                    m_entry.verified_at = rev
+                                    m_entry.last_used_rev = rev
+                            else:
+                                f_entry = cells[done_frame.cell]
+                                f_entry.verified_at = rev
+                                f_entry.last_used_rev = rev
+                            deliver(cells[done_frame.cell].value)
+                            continue
+
+                        dep = top.deps[top.index]
+                        if top.scc is not None and dep in top.scc.members:
+                            if not top.expanded_scc:
+                                checked = set(top.deps[: top.index])
+                                extra = tuple(d for d in top.scc.external_deps if d not in checked)
+                                top.deps = (*top.deps[: top.index], *extra)
+                                top.expanded_scc = True
+                            else:
+                                top.index += 1
+                            continue
+
+                        if dep in on_stack:
+                            handle_on_stack_floor(stack.index(dep))
+                        elif dep in verifying:
+                            owner = verifying[dep]
                             if owner[0] == token:
                                 unwind_to_verify(owner[1])
                             else:
                                 abort_work_for_verify_cycle()
-                                raise _VerifyCycle(child)
-                        elif dep_entry is not None:
-                            push_verify(child, dep_entry, demanded.iterate)
+                                raise _VerifyCycle(dep)
                         else:
-                            start_cell(child, demanded.iterate)
-                else:
-                    if top.index == len(top.deps):
-                        done_frame = pop_verify()
-                        if done_frame.scc is not None:
-                            done_frame.scc.verified_at = rev
-                            for member in done_frame.scc.members:
-                                m_entry = cells[member]
-                                m_entry.verified_at = rev
-                                m_entry.last_used_rev = rev
-                        else:
-                            f_entry = cells[done_frame.cell]
-                            f_entry.verified_at = rev
-                            f_entry.last_used_rev = rev
-                        deliver(cells[done_frame.cell].value)
-                        continue
-
-                    dep = top.deps[top.index]
-                    if top.scc is not None and dep in top.scc.members:
-                        if not top.expanded_scc:
-                            checked = set(top.deps[: top.index])
-                            extra = tuple(d for d in top.scc.external_deps if d not in checked)
-                            top.deps = (*top.deps[: top.index], *extra)
-                            top.expanded_scc = True
-                        else:
-                            top.index += 1
-                        continue
-
-                    if dep in on_stack:
-                        handle_on_stack_floor(stack.index(dep))
-                    elif dep in verifying:
-                        owner = verifying[dep]
-                        if owner[0] == token:
-                            unwind_to_verify(owner[1])
-                        else:
-                            abort_work_for_verify_cycle()
-                            raise _VerifyCycle(dep)
-                    else:
-                        dep_entry = cells.get(dep)
-                        if dep_entry is None:
-                            unwind_to_verify(len(work) - 1)
-                        elif dep_entry.verified_at == rev:
-                            dep_entry.last_used_rev = rev
-                            if dep_entry.changed_at <= top.verified_at:
-                                top.index += 1
-                            else:
+                            dep_entry = cells.get(dep)
+                            if dep_entry is None:
                                 unwind_to_verify(len(work) - 1)
-                        else:
-                            push_verify(dep, dep_entry)
+                            elif dep_entry.verified_at == rev:
+                                dep_entry.last_used_rev = rev
+                                if dep_entry.changed_at <= top.verified_at:
+                                    top.index += 1
+                                else:
+                                    unwind_to_verify(len(work) - 1)
+                            else:
+                                push_verify(dep, dep_entry)
+                except Exception:
+                    if not retry_unordered_scc():
+                        raise
         finally:
             while work:
                 if isinstance(work[-1], _ComputeFrame):
